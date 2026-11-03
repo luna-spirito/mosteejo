@@ -1,8 +1,9 @@
-//! Agent tools: filesystem/terminal plus Telegram output. Handlers never
-//! fail — every outcome becomes model-readable text, so a tool error can
-//! never take down the turn.
+//! Agent tools: filesystem/terminal plus Telegram output and timer
+//! scheduling. Handlers never fail — every outcome becomes model-readable
+//! text, so a tool error can never take down the turn.
 
 use crate::channels::{Channels, Key};
+use crate::timers::{self, Timers, MAX_SECS};
 use crate::tg::Telegram;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ const TELEGRAM_LIMIT: usize = 4000;
 pub struct Tools<'a> {
     pub tg: Option<&'a Telegram>,
     pub channels: &'a Channels,
+    pub timers: &'a mut Timers,
     pub workspace: &'a Path,
 }
 
@@ -33,6 +35,8 @@ pub fn schemas() -> Value {
         edit_schema(),
         send_message_schema(),
         edit_message_schema(),
+        set_timer_schema(),
+        cancel_timer_schema(),
         // send_typing_schema(),
     ])
 }
@@ -130,6 +134,32 @@ fn send_typing_schema() -> Value {
     )
 }
 
+fn set_timer_schema() -> Value {
+    schema(
+        "set_timer",
+        "Schedule a wake-up timer: when it fires, you are woken with a notification naming it. \
+         Setting an existing name reschedules that timer. The reply reports the exact UTC fire \
+         time, the current time, and all active timers.",
+        json!({
+            "name": { "type": "string", "description": "Timer name, unique; use it to cancel or reschedule." },
+            "delay_secs": { "type": "integer", "description": "Seconds from now until the timer fires, 1..=315360000." },
+            "repeat_after_secs": { "type": "integer", "description": "If > 0, re-fire every this many seconds keeping the phase; 0 (default) = one-shot." }
+        }),
+        &["name", "delay_secs"],
+    )
+}
+
+fn cancel_timer_schema() -> Value {
+    schema(
+        "cancel_timer",
+        "Cancel a wake-up timer by name. The reply lists the timers that remain active.",
+        json!({
+            "name": { "type": "string", "description": "Name of the timer to cancel." }
+        }),
+        &["name"],
+    )
+}
+
 fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "function",
@@ -152,7 +182,7 @@ pub fn parse_arguments(raw: &str) -> Result<Value> {
 }
 
 impl<'a> Tools<'a> {
-    pub async fn execute(&self, name: &str, args: Value) -> String {
+    pub async fn execute(&mut self, name: &str, args: Value) -> String {
         if !args.is_object() {
             return "Error: tool arguments must be a JSON object.".into();
         }
@@ -163,6 +193,8 @@ impl<'a> Tools<'a> {
             "edit_file" => self.edit_file(&args),
             "send_message" => self.send_message(&args).await,
             "edit_message" => self.edit_message(&args).await,
+            "set_timer" => self.set_timer(&args),
+            "cancel_timer" => self.cancel_timer(&args),
             "send_typing" => self.send_typing(&args).await,
             other => format!("Error: unknown tool `{other}`."),
         }
@@ -373,6 +405,51 @@ impl<'a> Tools<'a> {
         }
     }
 
+    fn set_timer(&mut self, args: &Value) -> String {
+        let (Some(name), Some(delay)) =
+            (str_arg(args, "name"), args.get("delay_secs").and_then(Value::as_u64))
+        else {
+            return err_arg("name, delay_secs");
+        };
+        let repeat = args.get("repeat_after_secs").and_then(Value::as_u64).unwrap_or(0);
+        if name.trim().is_empty() {
+            return "Error: name must not be empty.".into();
+        }
+        if delay == 0 || delay > MAX_SECS {
+            return format!("Error: delay_secs must be 1..={MAX_SECS}.");
+        }
+        if repeat > MAX_SECS {
+            return format!("Error: repeat_after_secs must be 0..={MAX_SECS}.");
+        }
+        let now = timers::now();
+        let (timer, replaced) = self.timers.set(now, name, delay, repeat);
+        format!(
+            "Timer set{}: {}. Active timers:\n{}",
+            if replaced { " (replaced an existing timer)" } else { "" },
+            timers::describe(&timer, now),
+            self.timers.list(now),
+        )
+    }
+
+    fn cancel_timer(&mut self, args: &Value) -> String {
+        let Some(name) = str_arg(args, "name") else {
+            return err_arg("name");
+        };
+        if !self.timers.cancel(name) {
+            return format!(
+                "Error: no timer named `{name}`. Active timers:\n{}",
+                self.timers.list(timers::now()),
+            );
+        }
+        if self.timers.is_empty() {
+            return format!("Canceled timer {name}. No active timers left.");
+        }
+        format!(
+            "Canceled timer {name}. Active timers:\n{}",
+            self.timers.list(timers::now()),
+        )
+    }
+
     /// Live resolution against the registry (not the frozen session head);
     /// the error names what is known so the model can self-correct.
     fn channel(&self, name: &str) -> Result<Key, String> {
@@ -510,10 +587,11 @@ mod tests {
         Channels::empty(&state, dir)
     }
 
-    fn tools<'a>(dir: &'a Path, channels: &'a Channels) -> Tools<'a> {
+    fn tools<'a>(dir: &'a Path, channels: &'a Channels, timers: &'a mut Timers) -> Tools<'a> {
         Tools {
             tg: None,
             channels,
+            timers,
             workspace: dir,
         }
     }
@@ -528,6 +606,8 @@ mod tests {
             "edit_file",
             "send_message",
             "edit_message",
+            "set_timer",
+            "cancel_timer",
         ] {
             assert!(
                 all.as_array()
@@ -544,13 +624,54 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rpbot-tools-ch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = channel_store(&dir);
-        let t = tools(&dir, &store);
+        let mut timers = Timers::load(&dir);
+        let t = tools(&dir, &store, &mut timers);
         // Unknown names fail with the known list, before any Telegram call.
         let out = tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(t.send_message(&json!({ "channel": "OOC", "text": "hi" })));
         assert!(out.contains("unknown channel `OOC`"), "{out}");
         // (Registration itself is covered by the channels module tests.)
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn timer_tools_set_validate_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("rpbot-timers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = channel_store(&dir);
+        let mut timers = Timers::load(&dir);
+        {
+            let mut t = tools(&dir, &store, &mut timers);
+            let out = t.set_timer(&json!({ "name": "nap", "delay_secs": 60 }));
+            assert!(out.contains("Timer set: nap — fires at"), "{out}");
+            assert!(out.contains("one-shot"), "{out}");
+            assert!(out.contains("Active timers:\n* nap —"), "{out}");
+            // Same name reschedules instead of duplicating.
+            let out = t.set_timer(&json!({ "name": "nap", "delay_secs": 120, "repeat_after_secs": 30 }));
+            assert!(out.contains("replaced an existing timer"), "{out}");
+            assert!(out.contains("repeats every 30s"), "{out}");
+            // Bounds and empty names are rejected.
+            for args in [
+                json!({ "name": "x", "delay_secs": 0 }),
+                json!({ "name": "x", "delay_secs": 9_000_000_000u64 }),
+                json!({ "name": "x", "delay_secs": 60, "repeat_after_secs": 9_000_000_000u64 }),
+                json!({ "name": "  ", "delay_secs": 60 }),
+                json!({ "delay_secs": 60 }),
+            ] {
+                let out = t.set_timer(&args);
+                assert!(out.starts_with("Error:"), "{args} -> {out}");
+            }
+            // Cancelling an unknown name reports the known ones.
+            let out = t.cancel_timer(&json!({ "name": "ghost" }));
+            assert!(out.contains("no timer named `ghost`"), "{out}");
+            assert!(out.contains("* nap —"), "{out}");
+        }
+        // The registry persisted; a restart sees the same timer.
+        let mut reloaded = Timers::load(&dir);
+        assert!(!reloaded.is_empty());
+        assert!(reloaded.cancel("nap"));
+        assert!(reloaded.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -573,7 +694,8 @@ mod tests {
         let path = dir.join("f.txt");
         std::fs::write(&path, "aa bb aa").unwrap();
         let store = channel_store(&dir);
-        let t = tools(&dir, &store);
+        let mut timers = Timers::load(&dir);
+        let t = tools(&dir, &store, &mut timers);
         let out = t.edit_file(&json!({ "path": "f.txt", "old_string": "aa", "new_string": "cc" }));
         assert!(out.contains("occurs 2 times"), "{out}");
         let out = t.edit_file(&json!({ "path": "f.txt", "old_string": "aa", "new_string": "cc", "replace_all": true }));
@@ -587,7 +709,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rpbot-tools2-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = channel_store(&dir);
-        let t = tools(&dir, &store);
+        let mut timers = Timers::load(&dir);
+        let t = tools(&dir, &store, &mut timers);
         let out = t.write_file(&json!({ "path": "notes/a.md", "content": "# Notes" }));
         assert!(out.starts_with("Wrote"), "{out}");
         let out = t.read_file(&json!({ "path": "notes/a.md" }));
@@ -599,7 +722,8 @@ mod tests {
     fn telegram_tools_offline_report_error() {
         let dir = std::env::temp_dir();
         let store = channel_store(&dir);
-        let t = tools(&dir, &store);
+        let mut timers = Timers::load(&dir);
+        let t = tools(&dir, &store, &mut timers);
         let out = t.edit_file(&json!({ "path": "x", "old_string": "a", "new_string": "b" }));
         assert!(out.starts_with("Error:"));
         let out = tokio::runtime::Runtime::new()

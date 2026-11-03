@@ -8,6 +8,7 @@ mod config;
 mod llm;
 mod session;
 mod tg;
+mod timers;
 mod tools;
 
 use crate::agent::{Agent, Inbox};
@@ -16,6 +17,7 @@ use crate::config::Config;
 use crate::llm::Llm;
 use crate::session::Session;
 use crate::tg::{Telegram, Update, Verdict, WatchList};
+use crate::timers::Timers;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,7 +94,8 @@ async fn run(cfg: Config) -> Result<()> {
 
     let llm = Llm::new(&cfg.llm.base_url, cfg.llm.api_key.clone().expect("resolved by config"))?;
     let channels = Channels::load(&cfg.agent.state_dir, &cfg.agent.workspace_dir);
-    Agent::new(cfg, llm, tg, session, Inbox { rx, notify }, watch, channels)
+    let timers = Timers::load(&cfg.agent.state_dir);
+    Agent::new(cfg, llm, tg, session, Inbox { rx, notify }, watch, channels, timers)
         .run()
         .await
 }

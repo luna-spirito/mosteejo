@@ -2,7 +2,8 @@
 //!
 //! Wake model: priority updates (DMs, subscribed topics, pings there,
 //! reactions in them) signal an immediate wake; everything else waits for
-//! the idle tick. On every wake the whole buffered queue is replayed into
+//! the idle tick; timer deadlines (see `timers`) wake the agent on their
+//! own schedule. On every wake the whole buffered queue is replayed into
 //! the conversation as one user message, then a normal turn runs
 //! (LLM <-> tools) until the model stops calling tools.
 
@@ -10,6 +11,7 @@ use crate::channels::Channels;
 use crate::config::Config;
 use crate::llm::{ChatError, ChatOptions, Llm, Reply};
 use crate::session::{Message, Session, ToolCall, message_tokens, shadow_count};
+use crate::timers::{self, Timers};
 use crate::tg::{
     Attachment, Event, EventKind, MessageReaction, Telegram, Verdict, WatchList, render_reactions,
     timestamp,
@@ -182,6 +184,7 @@ pub struct Agent {
     inbox: Inbox,
     watch: WatchList,
     channels: Channels,
+    timers: Timers,
     schemas: Value,
     choice: ModelChoice,
     last_wake: Instant,
@@ -193,6 +196,9 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Wiring breadth, not logic depth: each argument is a distinct service
+    /// handed over from main.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Config,
         llm: Llm,
@@ -201,6 +207,7 @@ impl Agent {
         inbox: Inbox,
         watch: WatchList,
         channels: Channels,
+        timers: Timers,
     ) -> Self {
         let schemas = crate::tools::schemas();
         let choice = ModelChoice::load(
@@ -217,6 +224,7 @@ impl Agent {
             inbox,
             watch,
             channels,
+            timers,
             schemas,
             choice,
             last_wake: Instant::now(),
@@ -239,6 +247,7 @@ impl Agent {
     }
 
     pub async fn run(mut self) -> Result<()> {
+        self.startup_timers().await;
         loop {
             self.wait_for_wake().await;
             let asleep = self.last_wake.elapsed();
@@ -259,11 +268,14 @@ impl Agent {
                 }
             }
 
+            let now = timers::now();
+            let fired = self.timers.collect_due(now);
+            let timer_text = (!fired.is_empty()).then(|| self.timers.wake_notification(&fired, now));
             let (text, images) = format_events(&roleplay, Some(asleep), &self.channels);
-            let wake = match text {
-                Some(text) => Message::user_with_images(text, images),
-                None if self.cfg.agent.heartbeat => Message::user(HEARTBEAT),
-                None => continue,
+            let wake = merge_wake(timer_text, text, images)
+                .or_else(|| self.cfg.agent.heartbeat.then(|| Message::user(HEARTBEAT)));
+            let Some(wake) = wake else {
+                continue;
             };
             self.session.append(wake)?;
             // «Bot is typing…» in every chat that woke the agent, refreshed
@@ -273,6 +285,26 @@ impl Agent {
             if let Err(e) = self.run_turn().await {
                 tracing::error!(error = %e, "turn failed; will retry on next wake");
             }
+        }
+    }
+
+    /// Session start: enumerate the active timers for the model. Timers that
+    /// came due during a downtime fire here — late, never dropped — and the
+    /// turn lets the model react before anything else happens.
+    async fn startup_timers(&mut self) {
+        let now = timers::now();
+        let fired = self.timers.collect_due(now);
+        let text = self.timers.startup_notification(&fired, now);
+        if text.is_empty() {
+            return;
+        }
+        tracing::info!(fired = fired.len(), active = self.timers.len(), "timers at session start");
+        if let Err(e) = self.session.append(Message::user(text)) {
+            tracing::error!(error = %e, "could not append the startup timer listing");
+            return;
+        }
+        if let Err(e) = self.run_turn().await {
+            tracing::error!(error = %e, "startup turn failed");
         }
     }
 
@@ -321,9 +353,11 @@ impl Agent {
             }
             let notified = self.inbox.notify.notified();
             let idle = Duration::from_secs(self.cfg.agent.idle_wake_secs);
+            let timer = self.timers.until_next(timers::now());
             tokio::select! {
                 _ = notified => {}
                 _ = tokio::time::sleep(idle) => return,
+                _ = timer_wait(timer) => return,
             }
         }
     }
@@ -393,10 +427,11 @@ impl Agent {
         }
     }
 
-    fn tools(&self) -> Tools<'_> {
+    fn tools(&mut self) -> Tools<'_> {
         Tools {
             tg: Some(&self.tg),
             channels: &self.channels,
+            timers: &mut self.timers,
             workspace: &self.cfg.agent.workspace_dir,
         }
     }
@@ -570,7 +605,7 @@ impl Agent {
     /// the surface. All tools stay available, including Telegram's. The
     /// request replays the surface verbatim, so the provider prefix cache
     /// stays warm and only the instruction is novel.
-    async fn summarize(&self) -> Result<String> {
+    async fn summarize(&mut self) -> Result<String> {
         let mut scratch = self.composed();
         scratch.push(Message::user(COMPACTION_INSTRUCTION));
         loop {
@@ -601,6 +636,35 @@ impl Agent {
                 scratch.push(Message::tool_result(call.id, out));
             }
         }
+    }
+}
+
+/// A `select` arm that completes at the earliest timer deadline and never
+/// completes when no timer is set.
+async fn timer_wait(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Compose the wake message: the Telegram events with their images, the
+/// timer notification appended when timers fired. `None` when neither is
+/// present (the heartbeat fallback decides what happens then).
+fn merge_wake(
+    timer_text: Option<String>,
+    events_text: Option<String>,
+    images: Vec<String>,
+) -> Option<Message> {
+    match (timer_text, events_text) {
+        (Some(timer), Some(mut events)) => {
+            events.push_str("\n\n");
+            events.push_str(&timer);
+            Some(Message::user_with_images(events, images))
+        }
+        (Some(timer), None) => Some(Message::user(timer)),
+        (None, Some(events)) => Some(Message::user_with_images(events, images)),
+        (None, None) => None,
     }
 }
 
@@ -981,6 +1045,23 @@ mod tests {
             text.starts_with("[Telegram: 1 new update(s) from topic 42 arrived while you were working]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn timer_block_merges_with_events() {
+        let channels = channels();
+        let (text, images) =
+            format_events(&[event_with_text("hi")], Some(Duration::from_secs(30)), &channels);
+        // Both present: events first, timer notification appended.
+        let wake = merge_wake(Some("[timers] due".into()), text, images).unwrap();
+        assert!(wake.text.starts_with("[Telegram: 1 new update(s)"), "{}", wake.text);
+        assert!(wake.text.ends_with("\n\n[timers] due"), "{}", wake.text);
+        // Timer alone stands on its own; nothing at all is a non-wake.
+        assert_eq!(
+            merge_wake(Some("[timers] due".into()), None, vec![]).unwrap().text,
+            "[timers] due"
+        );
+        assert!(merge_wake(None, None, vec![]).is_none());
     }
 
     #[test]
