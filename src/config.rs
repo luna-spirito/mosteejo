@@ -115,6 +115,10 @@ pub struct AgentCfg {
     pub idle_wake_secs: u64,
     #[serde(default = "default_true")]
     pub heartbeat: bool,
+    /// Obfuscate newly written session records. Existing plaintext records
+    /// remain readable, so this can be toggled without losing a session.
+    #[serde(default)]
+    pub obfuscate_sessions: bool,
 }
 
 impl Config {

@@ -63,3 +63,9 @@ state_dir = "state"
 idle_wake_secs = 600
 # Send a heartbeat prompt even when nothing happened during the tick.
 heartbeat = true
+
+# Obfuscate newly written records in state/sessions/*.jsonl. Existing
+# plaintext records stay readable, so this can be toggled at any time; the
+# agent still reads its session normally. This is obfuscation, not encryption:
+# it stops casual `cat`/grep inspection, not someone with the bot binary/source.
+# obfuscate_sessions = true

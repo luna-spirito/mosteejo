@@ -159,6 +159,11 @@ let
           type = lib.types.bool;
           default = true;
         };
+        obfuscateSessions = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Obfuscate newly written records in state/sessions/*.jsonl. Existing plaintext records stay readable and the agent is unaffected; this is obfuscation, not encryption.";
+        };
       };
     };
 
@@ -190,6 +195,7 @@ let
           state_dir = config.agent.stateDir;
           idle_wake_secs = config.agent.idleWakeSecs;
           heartbeat = config.agent.heartbeat;
+          obfuscate_sessions = config.agent.obfuscateSessions;
         };
       };
     };

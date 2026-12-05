@@ -53,7 +53,7 @@ async fn run(cfg: Config) -> Result<()> {
     std::fs::create_dir_all(&cfg.agent.state_dir).context("create state dir")?;
     let offset_path = PathBuf::from(&cfg.agent.state_dir).join("tg_offset");
 
-    let session = Session::load(&cfg.agent.state_dir)?;
+    let session = Session::load(&cfg.agent.state_dir, cfg.agent.obfuscate_sessions)?;
 
     let watch = WatchList {
         allowed_users: cfg.telegram.allowed_users.iter().map(|u| u.id).collect(),
