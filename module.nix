@@ -191,6 +191,12 @@ let
             default = "gocryptfs_passphrase";
             description = "Credential name holding the gocryptfs passphrase.";
           };
+          owner = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "988:988";
+            description = "uid:gid the encrypted mount is presented as (gocryptfs -force_owner). Must match the service user; required because the storage helper runs as root.";
+          };
         };
       };
     };
@@ -259,6 +265,9 @@ in
           cipherDir = if enc.cipherDir == null then dirOf icfg.agent.workspaceDir else enc.cipherDir;
           sourceDir = dirOf icfg.agent.workspaceDir;
           scriptName = "rp-bot-${name}-crypt";
+          owner = if enc.owner == null
+            then throw "services.rp-bots.instances.${name}.agent.encryptedStorage.owner must be set to uid:gid"
+            else enc.owner;
         in
         pkgs.writeShellApplication {
           name = scriptName;
@@ -268,6 +277,7 @@ in
             findutils
             fuse3
             gocryptfs
+            gnused
             util-linux
           ];
           text = ''
@@ -280,7 +290,7 @@ in
             backup_root=${lib.escapeShellArg enc.backupDir}
             backup_prefix=${lib.escapeShellArg "${enc.backupDir}/${name}-"}
             config_template=${lib.escapeShellArg icfg.configFile}
-            pass="$CREDENTIALS_DIRECTORY/${enc.passphraseCredential}"
+            owner=${lib.escapeShellArg owner}
             migration_marker=${lib.escapeShellArg "${enc.backupDir}/${name}.migration"}
 
             cleanup_mounts() {
@@ -293,11 +303,15 @@ in
 
             do_mount() {
               cleanup_mounts
+              pass="$CREDENTIALS_DIRECTORY/${enc.passphraseCredential}"
               if [ ! -r "$pass" ]; then
                 echo "gocryptfs passphrase credential is missing: $pass" >&2
                 exit 1
               fi
-              owner=$(stat -c '%u:%g' "$runtime_dir")
+              # The storage unit runs as root; hand the runtime directory to
+              # the bot user so it can traverse the opaque mountpoint.
+              chown "$owner" "$runtime_dir"
+              chmod 0700 "$runtime_dir"
 
               if [ -e "$migration_marker" ]; then
                 echo "unfinished migration marker present: $migration_marker" >&2
@@ -333,7 +347,7 @@ in
                   gocryptfs -q -passfile "$pass" "$cipher" "$tmp_mount"
                   cp -a "$backup/." "$tmp_mount/."
                   sync
-                  if ! diff -qr "$backup" "$tmp_mount" >/dev/null; then
+                  if ! diff -qr --no-dereference "$backup" "$tmp_mount" >/dev/null; then
                     echo "migration verification failed; plaintext backup is at $backup" >&2
                     fusermount3 -uz "$tmp_mount" || true
                     exit 1
@@ -370,15 +384,20 @@ in
         let
           enc = icfg.agent.encryptedStorage;
           runtimeDir = opaqueRuntime name;
-          runtimeRelative = lib.removePrefix "/run/" runtimeDir;
-          cryptScript = mkCryptScript name icfg;
+          storageUnit = "rp-bot-${name}-storage.service";
           stateDirectory = if enc.enable then null else stateDirectoryOf icfg.agent.workspaceDir;
           dataRoot = if enc.enable then runtimeDir else dirOf icfg.agent.workspaceDir;
+          # The passphrase is only needed by the root storage helper; never
+          # expose it to the bot's sandbox (its bash tool could read it).
+          botCredentials = if enc.enable
+            then removeAttrs icfg.credentials [ enc.passphraseCredential ]
+            else icfg.credentials;
         in
         {
           description = "Telegram RP roleplay bot (${name})";
-          after = [ "network-online.target" ];
+          after = [ "network-online.target" ] ++ lib.optional enc.enable storageUnit;
           wants = [ "network-online.target" ];
+          requires = lib.optional enc.enable storageUnit;
           wantedBy = [ "multi-user.target" ];
 
           environment.RUST_LOG = lib.mkDefault "info";
@@ -389,7 +408,7 @@ in
               then "${cfg.package}/bin/rp-bot ${runtimeDir}/config.toml"
               else "${cfg.package}/bin/rp-bot ${icfg.configFile}";
             WorkingDirectory = dataRoot;
-            LoadCredential = lib.mapAttrsToList (cname: path: "${cname}:${path}") icfg.credentials;
+            LoadCredential = lib.mapAttrsToList (cname: path: "${cname}:${path}") botCredentials;
             DynamicUser = true;
             Restart = "on-failure";
             RestartSec = 5;
@@ -398,15 +417,15 @@ in
             # the agent's own bash tool then runs inside the same sandbox.
             NoNewPrivileges = true;
             PrivateTmp = true;
-            # The minimal /dev from PrivateDevices= has no /dev/fuse, and
-            # DeviceAllow= cannot add it. The helper runs as root; the bot is
-            # still an unprivileged DynamicUser with no capabilities.
+            # The minimal /dev from PrivateDevices= has no /dev/fuse; the
+            # separate storage helper mounts gocryptfs outside this namespace,
+            # so the bot itself never needs the device.
             PrivateDevices = !enc.enable;
             ProtectHome = true;
             # The gocryptfs mount lives in a random /run subdirectory. "strict"
             # remounts the whole hierarchy (including /run) read-only and then
             # re-enables selected paths; "full" leaves /run alone, so the
-            # propagated FUSE mount stays writable. /usr, /boot, /efi and /etc
+            # inherited FUSE mount stays writable. /usr, /boot, /efi and /etc
             # remain read-only, and the unprivileged bot cannot write /var/lib.
             ProtectSystem = if enc.enable then "full" else "strict";
             ProtectKernelTunables = true;
@@ -422,11 +441,40 @@ in
             CapabilityBoundingSet = "";
           } // lib.optionalAttrs (stateDirectory != null) {
             StateDirectory = stateDirectory;
-          } // lib.optionalAttrs enc.enable {
+          };
+        };
+
+      # The FUSE mount cannot be created in the bot's ExecStartPre: systemd
+      # kills everything forked there before ExecStart, and the bot's private
+      # mount namespace is created per main process. A separate root unit
+      # mounts gocryptfs in the host namespace first; the bot inherits the
+      # mount when its namespace is set up (After= below).
+      mkStorageService = name: icfg:
+        let
+          enc = icfg.agent.encryptedStorage;
+          cryptScript = mkCryptScript name icfg;
+          runtimeRelative = lib.removePrefix "/run/" (opaqueRuntime name);
+        in
+        {
+          description = "Encrypted storage for Telegram RP roleplay bot (${name})";
+          wantedBy = [ "multi-user.target" ];
+          before = [ "rp-bot-${name}.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${cryptScript}/bin/rp-bot-${name}-crypt mount";
+            ExecStop = "${cryptScript}/bin/rp-bot-${name}-crypt unmount";
             RuntimeDirectory = runtimeRelative;
             RuntimeDirectoryMode = "0700";
-            ExecStartPre = [ "+${cryptScript}/bin/rp-bot-${name}-crypt mount" ];
-            ExecStopPost = [ "+${cryptScript}/bin/rp-bot-${name}-crypt unmount" ];
+            # First start may copy a large plaintext workspace into the new
+            # encrypted root, which takes minutes on slow hardware.
+            TimeoutStartSec = "1800";
+            TimeoutStopSec = "120";
+            LoadCredential = [ "${enc.passphraseCredential}:${icfg.credentials.${enc.passphraseCredential}}" ];
+            NoNewPrivileges = true;
+            UMask = "0077";
+            # Deliberately no PrivateTmp/ProtectSystem: those would create a
+            # mount namespace and hide the FUSE mount from the bot.
           };
         };
     in
@@ -445,6 +493,10 @@ in
             message = "services.rp-bots.instances.${name}: encryptedStorage requires credentials.${enc.passphraseCredential}";
           }
           {
+            assertion = !enc.enable || enc.owner != null;
+            message = "services.rp-bots.instances.${name}: encryptedStorage requires encryptedStorage.owner (uid:gid of the service user)";
+          }
+          {
             assertion = !enc.enable || dirOf icfg.agent.workspaceDir == dirOf icfg.agent.stateDir;
             message = "services.rp-bots.instances.${name}: encryptedStorage requires workspaceDir and stateDir to share one parent directory";
           }
@@ -458,8 +510,12 @@ in
           }
         ]) cfg.instances);
 
-      systemd.services = lib.mapAttrs'
-        (name: icfg: lib.nameValuePair "rp-bot-${name}" (mkService name icfg))
-        cfg.instances;
+      systemd.services =
+        lib.mapAttrs'
+          (name: icfg: lib.nameValuePair "rp-bot-${name}" (mkService name icfg))
+          cfg.instances
+        // lib.mapAttrs'
+          (name: icfg: lib.nameValuePair "rp-bot-${name}-storage" (mkStorageService name icfg))
+          (lib.filterAttrs (_: icfg: icfg.agent.encryptedStorage.enable) cfg.instances);
     };
 }
