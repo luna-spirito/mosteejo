@@ -93,13 +93,10 @@ poller (getUpdates) ──> фильтр ingress ──> inbox (очередь) 
   старте и пересканируется при компакции, а между ними не меняется ни на
   байт (стабильный префикс — тёплый префиксный кэш). Поверхность при этом
   всё равно append-only: каждый запрос — тупой `.push` без пересборки.
-  При `agent.obfuscate_sessions = true` новые записи журнала
-  обфусцируются (`rps1:` + base64 от XOR'а с зашитым потоком), поэтому
-  `cat`/`grep` по `state/sessions/*.jsonl` больше ничего не показывают.
-  Старые plaintext-записи и архивы читаются как раньше, так что опцию
-  можно включать и выключать на живой сессии; агент работает с ней
-  прозрачно. Это именно обфускация, не шифрование: от того, у кого есть
-  бинарь/исходники, она не защищает. Компакция ротирует
+  Новые записи журнала всегда пишутся как обычный JSONL; старые
+  обфусцированные строки `rps1:` читаются автоматически. Шифрование
+  data-root целиком (сессии и chat-логи) настраивается в NixOS-модуле
+  через gocryptfs — см. «Развёртывание». Компакция ротирует
   сессию: новый файл начинается с чекпоинта и хвоста, старый остаётся
   архивом — файлы ограничены по размеру. Старый однофайловый формат
   (`session.jsonl`) мигрирует автоматически при первом старте (файл
@@ -215,21 +212,38 @@ services.rp-bots = {
     credentials = {
       telegram_bot_token = config.age.secrets."tg-token".path;   # или sops/файл
       zai_api_key = "/var/lib/secrets/zai.key";                  # или systemd-creds encrypt
+      gocryptfs_passphrase = config.age.secrets."gocryptfs".path;
     };
     telegram.allowedUsers = [{ id = 740313423; name = "Luna"; }];
     telegram.subscribedTopics = [{ chatId = -1001234; threadId = 42; }];
     agent.systemPrompt = ''
       Ты — трактирщик в фэнтезийной таверне. Веди сцену, не пиши за игроков.
     '';
-    agent.obfuscateSessions = true;
+    agent.encryptedStorage.enable = true;
     llm.reasoningEffort = "low";
   };
 };
 ```
 
+Для `agent.encryptedStorage.enable = true` весь data-root бота (workspace и
+state) лежит в gocryptfs-cipherdir, а открытый текст монтируется в случайный
+подкаталог `/run` без имени бота; конфиг генерируется при старте. Пароль
+передаётся credential'ом `gocryptfs_passphrase` (имя можно переопределить
+через `agent.encryptedStorage.passphraseCredential`). При первом включении
+старые `workspace/` и `state/` убираются в root-only backup, копируются в
+шифрованный mount и сверяются `diff -qr`; путь backup пишется в journal, а
+незавершённая миграция блокирует повторный старт маркером.
+Backup не удаляется сам — после проверки его нужно удалить вручную, иначе
+старые данные остаются открытым текстом. Это защита at rest: пока сервис
+работает, root и процессы с доступом к mount видят открытый текст. Passphrase
+и cipherdir нужно бэкапить вместе — без пароля история невосстановима.
+Выключать encryption на уже зашифрованном инстансе без ручной расшифровки
+нельзя: cipherdir занимает прежний data-root.
+
 Бот читает секреты из `$CREDENTIALS_DIRECTORY` (`LoadCredential`), env-переменные
 `TELEGRAM_BOT_TOKEN`/`ZAI_API_KEY` — запасной путь для локальной разработки.
-Юниты жёстко sandbox'ятся (DynamicUser, ProtectSystem=strict и т.д.); bash-инструмент
+Юниты жёстко sandbox'ятся (DynamicUser, ProtectSystem=strict, у зашифрованных —
+full, чтобы не переводить `/run`-mount в read-only, и т.д.); bash-инструмент
 агента работает внутри той же песочницы — писать он может только в workspace.
 
 Куда смотреть при запуске:
@@ -243,6 +257,10 @@ services.rp-bots = {
 * `state/tg_offset` — позиция long-poll (после рестарта старые обновления не
   переигрываются);
 * `workspace/` — рабочий стол агента (его заметки, `downloads/`, `notes/`).
+* при `agent.encryptedStorage.enable`: cipherdir `/var/lib/rp-bot/<name>`
+  (root-only), plaintext — случайный подкаталог в `/run`; старый plaintext
+  после миграции лежит в `/var/lib/rp-bot-backup/<name>-<ts>` до ручного
+  удаления.
 
 ## Что осознанно не сделано (кандидаты на следующую итерацию)
 

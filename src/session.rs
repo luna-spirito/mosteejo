@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-/// Marks an obfuscated session line. Plaintext JSON always begins with `{`,
-/// so the two formats are unambiguous per line and can be mixed in one file.
+/// Legacy obfuscated session-line marker. New records are plain JSONL inside
+/// a filesystem-encrypted mount; `rps1:` is kept only so old logs still load.
 const OBFUSCATED_PREFIX: &str = "rps1:";
 const OBFUSCATION_KEY: &[u8] = b"rp-bot session log obfuscation stream v1";
 
@@ -189,10 +189,6 @@ pub fn shadow_count(msgs: &[Message], retain_tokens: u64) -> Option<usize> {
 /// supplies it at request time, so a restart applies a new prompt at once.
 /// Compaction rotates to a fresh file seeded with `[checkpoint, tail]`,
 /// which also keeps every file's size bounded.
-///
-/// With `obfuscate` on, newly written records are stored as
-/// `rps1:<base64(xor(json))>`; plaintext records are still accepted, so an
-/// existing session survives enabling or disabling the option at any time.
 pub struct Session {
     surface: Vec<Message>,
     /// Channel list composed into the head of every request, right after
@@ -201,12 +197,11 @@ pub struct Session {
     /// so it stays byte-stable (cache-friendly) within a session generation.
     head: Option<Message>,
     state_dir: PathBuf,
-    obfuscate: bool,
     file: Option<(PathBuf, std::fs::File)>,
 }
 
 impl Session {
-    pub fn load(state_dir: &Path, obfuscate: bool) -> Result<Self> {
+    pub fn load(state_dir: &Path) -> Result<Self> {
         let pointer = state_dir.join("current");
         let (surface, file) = match std::fs::read_to_string(&pointer) {
             Ok(name) => {
@@ -222,21 +217,21 @@ impl Session {
                 (replay(ops), Some((path, file)))
             }
             Err(_) if state_dir.join("session.jsonl").exists() => {
-                let s = Self::migrate(state_dir, obfuscate)?;
+                let s = Self::migrate(state_dir)?;
                 return Ok(s);
             }
             Err(_) => (Vec::new(), None),
         };
         let mut surface = surface;
         repair_dangling_calls(&mut surface);
-        Ok(Self { surface, head: None, state_dir: state_dir.to_path_buf(), obfuscate, file })
+        Ok(Self { surface, head: None, state_dir: state_dir.to_path_buf(), file })
     }
 
     /// Convert a legacy single-file log (system prompt stored at the head,
     /// `Compact` ops shadowing a span after it) into the per-session layout.
     /// The stored prompt is dropped; the logical surface is re-seeded into a
     /// fresh file and the legacy one is renamed aside.
-    fn migrate(state_dir: &Path, obfuscate: bool) -> Result<Self> {
+    fn migrate(state_dir: &Path) -> Result<Self> {
         let legacy = state_dir.join("session.jsonl");
         let ops = std::io::BufReader::new(std::fs::File::open(&legacy)?)
             .lines()
@@ -247,8 +242,7 @@ impl Session {
             surface.remove(0);
         }
         repair_dangling_calls(&mut surface);
-        let mut session =
-            Self { surface, head: None, state_dir: state_dir.to_path_buf(), obfuscate, file: None };
+        let mut session = Self { surface, head: None, state_dir: state_dir.to_path_buf(), file: None };
         let carried = session.surface.clone();
         session.rotate_into(&carried)?;
         std::fs::rename(&legacy, state_dir.join("session.jsonl.migrated"))
@@ -274,7 +268,7 @@ impl Session {
         let mut file = std::fs::File::create(&path)
             .with_context(|| format!("create session file {}", path.display()))?;
         for m in messages {
-            Self::write(&mut file, self.obfuscate, &Op::Append { message: m.clone() })?;
+            Self::write(&mut file, &Op::Append { message: m.clone() })?;
         }
         std::fs::write(self.state_dir.join("current"), &name)?;
         self.file = Some((path, file));
@@ -309,7 +303,7 @@ impl Session {
             self.rotate_into(&[])?;
         }
         let (_, log) = self.file.as_mut().expect("rotated above");
-        Self::write(log, self.obfuscate, &Op::Append { message: message.clone() })?;
+        Self::write(log, &Op::Append { message: message.clone() })?;
         self.surface.push(message);
         Ok(())
     }
@@ -326,28 +320,13 @@ impl Session {
         Ok(())
     }
 
-    fn write(log: &mut std::fs::File, obfuscate: bool, op: &Op) -> Result<()> {
-        let line = if obfuscate {
-            encode_line(op)?
-        } else {
-            serde_json::to_string(op)?
-        };
+    fn write(log: &mut std::fs::File, op: &Op) -> Result<()> {
+        let line = serde_json::to_string(op)?;
         log.write_all(line.as_bytes())
             .and_then(|_| log.write_all(b"\n"))
             .and_then(|_| log.flush())
             .context("append to session log")
     }
-}
-
-fn encode_line(op: &Op) -> Result<String> {
-    let json = serde_json::to_vec(op)?;
-    let scrambled: Vec<u8> = json
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ OBFUSCATION_KEY[i % OBFUSCATION_KEY.len()])
-        .collect();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(scrambled);
-    Ok(format!("{OBFUSCATED_PREFIX}{encoded}"))
 }
 
 fn decode_line(line: &str) -> Result<Op> {
@@ -408,7 +387,6 @@ mod tests {
             surface: replay(ops),
             head: None,
             state_dir: std::env::temp_dir(),
-            obfuscate: false,
             file: None,
         };
         let (head, tail) = (session.tail_tokens(1), session.tail_tokens(0));
@@ -469,7 +447,7 @@ mod tests {
     fn compaction_rotates_to_a_fresh_session_file() {
         let dir = std::env::temp_dir().join(format!("rpbot-rot-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut s = Session::load(&dir, false).unwrap();
+        let mut s = Session::load(&dir).unwrap();
         s.append(Message::user("hi")).unwrap();
         s.append(Message::user("hello")).unwrap();
         s.compact(2, "user said hi".into()).unwrap();
@@ -480,7 +458,7 @@ mod tests {
         s.append(Message::user("more")).unwrap();
         drop(s);
         // A fresh load follows the pointer to the newest generation.
-        let s = Session::load(&dir, false).unwrap();
+        let s = Session::load(&dir).unwrap();
         assert_eq!(s.surface().len(), 2);
         assert!(s.surface()[0].text.contains("<compacted-summary>"));
         assert_eq!(s.surface()[1].text, "more");
@@ -506,7 +484,7 @@ mod tests {
         )
         .unwrap();
 
-        let s = Session::load(&dir, false).unwrap();
+        let s = Session::load(&dir).unwrap();
         // No stored prompt, checkpoint preserved, tail kept.
         assert_eq!(s.surface().len(), 2);
         assert!(s.surface().iter().all(|m| m.role != Role::System));
@@ -518,17 +496,24 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.join("sessions")).unwrap().count(), 1);
         // Migration is one-shot: the next load reads the new layout.
         drop(s);
-        let s = Session::load(&dir, false).unwrap();
+        let s = Session::load(&dir).unwrap();
         assert_eq!(s.surface().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn obfuscated_line_roundtrips_without_plaintext() {
+    fn legacy_obfuscated_line_still_decodes() {
         let op = Op::Append { message: Message::user("secret dialogue") };
-        let line = encode_line(&op).unwrap();
-        assert!(line.starts_with(OBFUSCATED_PREFIX));
-        assert!(!line.contains("secret dialogue"));
+        let json = serde_json::to_vec(&op).unwrap();
+        let scrambled: Vec<u8> = json
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ OBFUSCATION_KEY[i % OBFUSCATION_KEY.len()])
+            .collect();
+        let line = format!(
+            "{OBFUSCATED_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(scrambled)
+        );
         let Op::Append { message } = decode_line(&line).unwrap() else {
             panic!("expected append op");
         };
@@ -543,63 +528,5 @@ mod tests {
             panic!("expected append op");
         };
         assert_eq!(message.text, "legacy line");
-    }
-
-    #[test]
-    fn enabling_obfuscation_keeps_the_active_session_alive() {
-        let dir = std::env::temp_dir().join(format!("rpbot-obf-mixed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mut s = Session::load(&dir, false).unwrap();
-        s.append(Message::user("plain old line")).unwrap();
-        drop(s);
-
-        // Enabling the option appends encoded lines to the same active file;
-        // the existing plaintext line still loads into the surface.
-        let mut s = Session::load(&dir, true).unwrap();
-        assert_eq!(s.surface().len(), 1);
-        assert_eq!(s.surface()[0].text, "plain old line");
-        s.append(Message::user("hidden new line")).unwrap();
-        drop(s);
-
-        let log = std::fs::read_to_string(
-            dir.join("sessions").join(std::fs::read_to_string(dir.join("current")).unwrap().trim()),
-        )
-        .unwrap();
-        let lines: Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with('{'));
-        assert!(lines[1].starts_with(OBFUSCATED_PREFIX));
-        assert!(!log.contains("hidden new line"));
-
-        // Reading is independent of the current flag: both formats decode.
-        let s = Session::load(&dir, false).unwrap();
-        assert_eq!(s.surface().len(), 2);
-        assert_eq!(s.surface()[0].text, "plain old line");
-        assert_eq!(s.surface()[1].text, "hidden new line");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn obfuscation_applies_to_a_rotated_generation() {
-        let dir = std::env::temp_dir().join(format!("rpbot-obf-rot-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut s = Session::load(&dir, true).unwrap();
-        s.append(Message::user("one")).unwrap();
-        s.append(Message::user("two")).unwrap();
-        s.compact(2, "summary text".into()).unwrap();
-        drop(s);
-
-        let log = std::fs::read_to_string(
-            dir.join("sessions").join(std::fs::read_to_string(dir.join("current")).unwrap().trim()),
-        )
-        .unwrap();
-        assert!(log.lines().all(|line| line.starts_with(OBFUSCATED_PREFIX)));
-        assert!(!log.contains("summary text"));
-
-        let s = Session::load(&dir, false).unwrap();
-        assert_eq!(s.surface().len(), 1);
-        assert!(s.surface()[0].text.contains("summary text"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

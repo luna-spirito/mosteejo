@@ -7,7 +7,8 @@
 # credentials (`instances.<name>.credentials`, feed it
 # `config.age.secrets.*.path`, `config.sops.secrets.*.path` or plain files);
 # the unit mounts them via LoadCredential and the bot reads them from
-# $CREDENTIALS_DIRECTORY (names: `telegram_bot_token`, `zai_api_key`).
+# $CREDENTIALS_DIRECTORY (names: `telegram_bot_token`, `zai_api_key`,
+# optionally `gocryptfs_passphrase`).
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.rp-bots;
@@ -25,12 +26,16 @@ let
     then lib.removePrefix "/var/lib/" parent
     else null;
 
+  # Runtime paths for encrypted instances deliberately carry no bot name:
+  # the mountpoint is a random subdirectory of an opaque per-instance dir.
+  opaqueRuntime = name: "/run/.${builtins.substring 0 20 (builtins.hashString "sha256" "rp-bot:${name}")}";
+
   instanceOptions = { name, config, ... }: {
     options = {
       configFile = lib.mkOption {
         type = lib.types.path;
         readOnly = true;
-        description = "The rp.toml generated from this instance's options (secret-free).";
+        description = "The rp.toml generated from this instance's options (secret-free). With encryptedStorage it is a template containing @RP_DATA_ROOT@, rendered into the runtime directory at startup.";
       };
 
       credentials = lib.mkOption {
@@ -43,8 +48,9 @@ let
         description = ''
           Credential files exposed to this instance's service via
           LoadCredential. Expected attribute names: `telegram_bot_token`,
-          `zai_api_key`. Use `systemd-creds encrypt` / agenix / sops outputs
-          here. Distinct bots need distinct token files.
+          `zai_api_key`, and `gocryptfs_passphrase` when encryptedStorage is
+          enabled. Use `systemd-creds encrypt` / agenix / sops outputs here.
+          Distinct bots need distinct token files.
         '';
       };
 
@@ -162,43 +168,72 @@ let
         obfuscateSessions = lib.mkOption {
           type = lib.types.bool;
           default = false;
-          description = "Obfuscate newly written records in state/sessions/*.jsonl. Existing plaintext records stay readable and the agent is unaffected; this is obfuscation, not encryption.";
+          description = "Deprecated no-op: new session records are always plain JSONL inside the (optionally) encrypted data root. Old `rps1:` records are still read.";
+        };
+        encryptedStorage = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Encrypt the whole bot data root with gocryptfs. Requires the passphrase credential.";
+          };
+          cipherDir = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Persistent ciphertext directory. Defaults to the parent of workspaceDir/stateDir.";
+          };
+          backupDir = lib.mkOption {
+            type = lib.types.str;
+            default = "/var/lib/rp-bot-backup";
+            description = "Root-only directory for one-time plaintext backups made during first-start migration.";
+          };
+          passphraseCredential = lib.mkOption {
+            type = lib.types.str;
+            default = "gocryptfs_passphrase";
+            description = "Credential name holding the gocryptfs passphrase.";
+          };
         };
       };
     };
 
-    config = {
-      configFile = tomlFormat.generate "rp-bot-${name}.toml" {
-        telegram = dropNull {
-          api_url = config.telegram.apiUrl;
-          bot_username = config.telegram.botUsername;
-          allowed_users = map (u: dropNull { id = u.id; name = u.name; }) config.telegram.allowedUsers;
-          subscribed_topics = map (t: {
-            chat_id = t.chatId;
-            thread_id = t.threadId;
-          }) config.telegram.subscribedTopics;
-        };
-        llm = dropNull {
-          base_url = config.llm.baseUrl;
-          model = config.llm.model;
-          max_output_tokens = config.llm.maxOutputTokens;
-          temperature = config.llm.temperature;
-          reasoning_effort = config.llm.reasoningEffort;
-          preserve_thinking = config.llm.preserveThinking;
-          compaction_threshold_tokens = config.llm.compactionThresholdTokens;
-          compaction_retain_tokens = config.llm.compactionRetainTokens;
-        };
-        agent = dropNull {
-          system_prompt = config.agent.systemPrompt;
-          system_prompt_file = if config.agent.promptFile == null then null else toString config.agent.promptFile;
-          workspace_dir = config.agent.workspaceDir;
-          state_dir = config.agent.stateDir;
-          idle_wake_secs = config.agent.idleWakeSecs;
-          heartbeat = config.agent.heartbeat;
-          obfuscate_sessions = config.agent.obfuscateSessions;
+    config =
+      let
+        enc = config.agent.encryptedStorage;
+        workspaceName = baseNameOf config.agent.workspaceDir;
+        stateName = baseNameOf config.agent.stateDir;
+      in
+      {
+        configFile = tomlFormat.generate "rp-bot-${name}.toml" {
+          telegram = dropNull {
+            api_url = config.telegram.apiUrl;
+            bot_username = config.telegram.botUsername;
+            allowed_users = map (u: dropNull { id = u.id; name = u.name; }) config.telegram.allowedUsers;
+            subscribed_topics = map (t: {
+              chat_id = t.chatId;
+              thread_id = t.threadId;
+            }) config.telegram.subscribedTopics;
+          };
+          llm = dropNull {
+            base_url = config.llm.baseUrl;
+            model = config.llm.model;
+            max_output_tokens = config.llm.maxOutputTokens;
+            temperature = config.llm.temperature;
+            reasoning_effort = config.llm.reasoningEffort;
+            preserve_thinking = config.llm.preserveThinking;
+            compaction_threshold_tokens = config.llm.compactionThresholdTokens;
+            compaction_retain_tokens = config.llm.compactionRetainTokens;
+          };
+          agent = dropNull {
+            system_prompt = config.agent.systemPrompt;
+            system_prompt_file = if config.agent.promptFile == null then null else toString config.agent.promptFile;
+            workspace_dir =
+              if enc.enable then "@RP_DATA_ROOT@/${workspaceName}" else config.agent.workspaceDir;
+            state_dir =
+              if enc.enable then "@RP_DATA_ROOT@/${stateName}" else config.agent.stateDir;
+            idle_wake_secs = config.agent.idleWakeSecs;
+            heartbeat = config.agent.heartbeat;
+          };
         };
       };
-    };
   };
 in
 {
@@ -218,8 +253,128 @@ in
 
   config =
     let
+      mkCryptScript = name: icfg:
+        let
+          enc = icfg.agent.encryptedStorage;
+          cipherDir = if enc.cipherDir == null then dirOf icfg.agent.workspaceDir else enc.cipherDir;
+          sourceDir = dirOf icfg.agent.workspaceDir;
+          scriptName = "rp-bot-${name}-crypt";
+        in
+        pkgs.writeShellApplication {
+          name = scriptName;
+          runtimeInputs = with pkgs; [
+            coreutils
+            diffutils
+            findutils
+            fuse3
+            gocryptfs
+            util-linux
+          ];
+          text = ''
+            runtime_dir="$RUNTIME_DIRECTORY"
+            # Canonicalize: a plaintext instance created by the old module keeps
+            # its data in /var/lib/private/<name> behind a /var/lib/<name> symlink.
+            # Resolving makes the backup contain the real files and the move work.
+            cipher=$(realpath -m ${lib.escapeShellArg cipherDir})
+            source=$(realpath -m ${lib.escapeShellArg sourceDir})
+            backup_root=${lib.escapeShellArg enc.backupDir}
+            backup_prefix=${lib.escapeShellArg "${enc.backupDir}/${name}-"}
+            config_template=${lib.escapeShellArg icfg.configFile}
+            pass="$CREDENTIALS_DIRECTORY/${enc.passphraseCredential}"
+            migration_marker=${lib.escapeShellArg "${enc.backupDir}/${name}.migration"}
+
+            cleanup_mounts() {
+              find "$runtime_dir" -mindepth 1 -maxdepth 1 -type d | while IFS= read -r dir; do
+                if mountpoint -q "$dir"; then
+                  fusermount3 -uz "$dir" || true
+                fi
+              done
+            }
+
+            do_mount() {
+              cleanup_mounts
+              if [ ! -r "$pass" ]; then
+                echo "gocryptfs passphrase credential is missing: $pass" >&2
+                exit 1
+              fi
+              owner=$(stat -c '%u:%g' "$runtime_dir")
+
+              if [ -e "$migration_marker" ]; then
+                echo "unfinished migration marker present: $migration_marker" >&2
+                echo "restore the plaintext backup or remove the marker after verifying the encrypted data" >&2
+                exit 1
+              fi
+
+              if [ ! -e "$cipher/gocryptfs.conf" ]; then
+                if [ "$source" != "$cipher" ] && [ -d "$cipher" ] \
+                  && [ -n "$(find "$cipher" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+                  echo "refusing to initialize non-empty cipher dir without gocryptfs.conf: $cipher" >&2
+                  exit 1
+                fi
+
+                backup=""
+                if [ -d "$source" ] \
+                  && [ -n "$(find "$source" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+                  install -d -m 0700 "$backup_root"
+                  backup="$backup_prefix$(date -u +%Y%m%dT%H%M%SZ)"
+                  printf '%s\n' "$backup" > "$migration_marker"
+                  if ! mv "$source" "$backup"; then
+                    rm -f "$migration_marker"
+                    exit 1
+                  fi
+                  echo "previous plaintext data moved to $backup; delete it after verifying the encrypted data" >&2
+                fi
+
+                install -d -m 0700 "$cipher"
+                gocryptfs -q -init -passfile "$pass" "$cipher"
+
+                if [ -n "$backup" ]; then
+                  tmp_mount=$(mktemp -d "$runtime_dir/.XXXXXXXXXX")
+                  gocryptfs -q -passfile "$pass" "$cipher" "$tmp_mount"
+                  cp -a "$backup/." "$tmp_mount/."
+                  sync
+                  if ! diff -qr "$backup" "$tmp_mount" >/dev/null; then
+                    echo "migration verification failed; plaintext backup is at $backup" >&2
+                    fusermount3 -uz "$tmp_mount" || true
+                    exit 1
+                  fi
+                  fusermount3 -uz "$tmp_mount"
+                  rmdir "$tmp_mount"
+                  rm -f "$migration_marker"
+                fi
+              fi
+
+              mount_dir=$(mktemp -d "$runtime_dir/.XXXXXXXXXX")
+              gocryptfs -q -passfile "$pass" -allow_other -force_owner "$owner" "$cipher" "$mount_dir"
+              sed "s|@RP_DATA_ROOT@|$mount_dir|g" "$config_template" > "$runtime_dir/config.toml"
+              chown "$owner" "$runtime_dir/config.toml"
+              chmod 0600 "$runtime_dir/config.toml"
+            }
+
+            do_unmount() {
+              cleanup_mounts
+            }
+
+            case "''${1:-}" in
+              mount) do_mount ;;
+              unmount) do_unmount ;;
+              *)
+                echo "usage: $0 mount|unmount" >&2
+                exit 2
+                ;;
+            esac
+          '';
+        };
+
       mkService = name: icfg:
-        let stateDirectory = stateDirectoryOf icfg.agent.workspaceDir; in
+        let
+          enc = icfg.agent.encryptedStorage;
+          runtimeDir = opaqueRuntime name;
+          runtimeRelative = lib.removePrefix "/run/" runtimeDir;
+          cryptScript = mkCryptScript name icfg;
+          stateDirectory = if enc.enable then null else stateDirectoryOf icfg.agent.workspaceDir;
+          dataRoot = if enc.enable then runtimeDir else dirOf icfg.agent.workspaceDir;
+        in
         {
           description = "Telegram RP roleplay bot (${name})";
           after = [ "network-online.target" ];
@@ -229,8 +384,11 @@ in
           environment.RUST_LOG = lib.mkDefault "info";
 
           serviceConfig = {
-            ExecStart = "${cfg.package}/bin/rp-bot ${icfg.configFile}";
-            WorkingDirectory = dirOf icfg.agent.workspaceDir;
+            ExecStart =
+              if enc.enable
+              then "${cfg.package}/bin/rp-bot ${runtimeDir}/config.toml"
+              else "${cfg.package}/bin/rp-bot ${icfg.configFile}";
+            WorkingDirectory = dataRoot;
             LoadCredential = lib.mapAttrsToList (cname: path: "${cname}:${path}") icfg.credentials;
             DynamicUser = true;
             Restart = "on-failure";
@@ -240,9 +398,17 @@ in
             # the agent's own bash tool then runs inside the same sandbox.
             NoNewPrivileges = true;
             PrivateTmp = true;
-            PrivateDevices = true;
+            # The minimal /dev from PrivateDevices= has no /dev/fuse, and
+            # DeviceAllow= cannot add it. The helper runs as root; the bot is
+            # still an unprivileged DynamicUser with no capabilities.
+            PrivateDevices = !enc.enable;
             ProtectHome = true;
-            ProtectSystem = "strict";
+            # The gocryptfs mount lives in a random /run subdirectory. "strict"
+            # remounts the whole hierarchy (including /run) read-only and then
+            # re-enables selected paths; "full" leaves /run alone, so the
+            # propagated FUSE mount stays writable. /usr, /boot, /efi and /etc
+            # remain read-only, and the unprivileged bot cannot write /var/lib.
+            ProtectSystem = if enc.enable then "full" else "strict";
             ProtectKernelTunables = true;
             ProtectKernelModules = true;
             ProtectControlGroups = true;
@@ -256,10 +422,42 @@ in
             CapabilityBoundingSet = "";
           } // lib.optionalAttrs (stateDirectory != null) {
             StateDirectory = stateDirectory;
+          } // lib.optionalAttrs enc.enable {
+            RuntimeDirectory = runtimeRelative;
+            RuntimeDirectoryMode = "0700";
+            ExecStartPre = [ "+${cryptScript}/bin/rp-bot-${name}-crypt mount" ];
+            ExecStopPost = [ "+${cryptScript}/bin/rp-bot-${name}-crypt unmount" ];
           };
         };
     in
     {
+      assertions = lib.concatLists (lib.mapAttrsToList (name: icfg:
+        let
+          enc = icfg.agent.encryptedStorage;
+          sourceDir = dirOf icfg.agent.workspaceDir;
+          cipherDir = if enc.cipherDir == null then sourceDir else enc.cipherDir;
+          nestedCipher = cipherDir != sourceDir
+            && (lib.hasPrefix "${sourceDir}/" cipherDir || lib.hasPrefix "${cipherDir}/" sourceDir);
+        in
+        [
+          {
+            assertion = !enc.enable || icfg.credentials ? ${enc.passphraseCredential};
+            message = "services.rp-bots.instances.${name}: encryptedStorage requires credentials.${enc.passphraseCredential}";
+          }
+          {
+            assertion = !enc.enable || dirOf icfg.agent.workspaceDir == dirOf icfg.agent.stateDir;
+            message = "services.rp-bots.instances.${name}: encryptedStorage requires workspaceDir and stateDir to share one parent directory";
+          }
+          {
+            assertion = !enc.enable || sourceDir != "/";
+            message = "services.rp-bots.instances.${name}: encryptedStorage refuses to use / as the data root";
+          }
+          {
+            assertion = !enc.enable || !nestedCipher;
+            message = "services.rp-bots.instances.${name}: encryptedStorage.cipherDir must be the data root or a directory outside it, not nested in either direction";
+          }
+        ]) cfg.instances);
+
       systemd.services = lib.mapAttrs'
         (name: icfg: lib.nameValuePair "rp-bot-${name}" (mkService name icfg))
         cfg.instances;
