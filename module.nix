@@ -414,6 +414,18 @@ in
           wantedBy = [ "multi-user.target" ];
 
           environment.RUST_LOG = lib.mkDefault "info";
+          # The agent's bash tool spawns `bash -c`; helpers from the system
+          # prompt (python3, jq, curl) must be present inside the sandbox too.
+          path = with pkgs; [
+            bash
+            coreutils
+            curl
+            findutils
+            gnugrep
+            gnused
+            jq
+            python3
+          ];
 
           serviceConfig = {
             ExecStart =
