@@ -63,6 +63,7 @@ async fn run(cfg: Config) -> Result<()> {
             .iter()
             .map(|t| (t.chat_id, t.thread_id))
             .collect(),
+        subscribed_groups: cfg.telegram.subscribed_groups.clone(),
         bot_id: me.id,
         bot_username: bot_username.clone(),
     };

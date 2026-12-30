@@ -89,6 +89,12 @@ let
           default = [ ];
           description = "Topics the bot listens to and wakes on.";
         };
+        subscribedGroups = lib.mkOption {
+          type = lib.types.listOf lib.types.int;
+          default = [ ];
+          example = [ (-1001234567890) ];
+          description = "Whole groups (chat ids) the bot listens to and wakes on — every topic of each group, including newly created ones.";
+        };
       };
 
       llm = {
@@ -165,6 +171,11 @@ let
           type = lib.types.bool;
           default = true;
         };
+        notifyOnRestart = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "On service start, send the model the timers session-start notification and run a turn. Set false on machines that restart often; overdue timers still fire normally.";
+        };
         obfuscateSessions = lib.mkOption {
           type = lib.types.bool;
           default = false;
@@ -217,6 +228,7 @@ let
               chat_id = t.chatId;
               thread_id = t.threadId;
             }) config.telegram.subscribedTopics;
+            subscribed_groups = config.telegram.subscribedGroups;
           };
           llm = dropNull {
             base_url = config.llm.baseUrl;
@@ -237,6 +249,7 @@ let
               if enc.enable then "@RP_DATA_ROOT@/${stateName}" else config.agent.stateDir;
             idle_wake_secs = config.agent.idleWakeSecs;
             heartbeat = config.agent.heartbeat;
+            notify_on_restart = config.agent.notifyOnRestart;
           };
         };
       };

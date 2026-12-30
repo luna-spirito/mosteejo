@@ -171,6 +171,35 @@ fn is_model_command(event: &Event) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse `/reroll [description]` into the user-role message sent to the model.
+fn parse_reroll_command(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (cmd, rest) = match text.split_once(char::is_whitespace) {
+        Some((cmd, rest)) => (cmd, rest.trim()),
+        None => (text, ""),
+    };
+    if cmd.split('@').next() != Some("/reroll") {
+        return None;
+    }
+    let issue = if rest.is_empty() {
+        "Reroll: User has indicated an issue with your last role-playing message."
+            .to_string()
+    } else {
+        format!("Reroll: User has indicated an issue with your last role-playing message: {rest}.")
+    };
+    Some(format!(
+        "{issue} Rewrite the message using edit tool. Do not leave any excuses or \
+         mentions of problematic content, just apply the fix"
+    ))
+}
+
+fn reroll_prompt(event: &Event) -> Option<String> {
+    let EventKind::Message { msg, .. } = &event.kind else {
+        return None;
+    };
+    parse_reroll_command(msg.text.as_deref()?)
+}
+
 pub struct Inbox {
     pub rx: mpsc::UnboundedReceiver<crate::tg::Update>,
     pub notify: Arc<Notify>,
@@ -247,7 +276,9 @@ impl Agent {
     }
 
     pub async fn run(mut self) -> Result<()> {
-        self.startup_timers().await;
+        if self.cfg.agent.notify_on_restart {
+            self.startup_timers().await;
+        }
         loop {
             self.wait_for_wake().await;
             let asleep = self.last_wake.elapsed();
@@ -258,11 +289,15 @@ impl Agent {
             }
             let events = self.collect_events().await;
 
-            // Control-plane commands never reach the model's context.
+            // Control-plane commands are handled here; reroll turns into a
+            // user-role instruction for the model.
             let mut roleplay = Vec::new();
+            let mut rerolls = Vec::new();
             for event in events {
                 if is_model_command(&event) {
                     self.handle_model_command(event).await;
+                } else if let Some(prompt) = reroll_prompt(&event) {
+                    rerolls.push(prompt);
                 } else {
                     roleplay.push(event);
                 }
@@ -272,7 +307,7 @@ impl Agent {
             let fired = self.timers.collect_due(now);
             let timer_text = (!fired.is_empty()).then(|| self.timers.wake_notification(&fired, now));
             let (text, images) = format_events(&roleplay, Some(asleep), &self.channels);
-            let wake = merge_wake(timer_text, text, images)
+            let wake = attach_rerolls(merge_wake(timer_text, text, images), rerolls)
                 .or_else(|| self.cfg.agent.heartbeat.then(|| Message::user(HEARTBEAT)));
             let Some(wake) = wake else {
                 continue;
@@ -522,17 +557,23 @@ impl Agent {
     async fn ingest_arrivals(&mut self) -> Result<()> {
         let events = self.collect_events().await;
         let mut roleplay = Vec::new();
+        let mut rerolls = Vec::new();
         for event in events {
             if is_model_command(&event) {
                 self.handle_model_command(event).await;
+            } else if let Some(prompt) = reroll_prompt(&event) {
+                rerolls.push(prompt);
             } else {
                 roleplay.push(event);
             }
         }
         let (text, images) = format_events(&roleplay, None, &self.channels);
-        if let Some(text) = text {
-            self.session
-                .append(Message::user_with_images(text, images))?;
+        let message = attach_rerolls(
+            text.map(|text| Message::user_with_images(text, images)),
+            rerolls,
+        );
+        if let Some(message) = message {
+            self.session.append(message)?;
         }
         Ok(())
     }
@@ -666,6 +707,24 @@ fn merge_wake(
         (None, Some(events)) => Some(Message::user_with_images(events, images)),
         (None, None) => None,
     }
+}
+
+/// Turn reroll prompts into (or append them to) a user-role wake message.
+fn attach_rerolls(mut wake: Option<Message>, rerolls: Vec<String>) -> Option<Message> {
+    if rerolls.is_empty() {
+        return wake;
+    }
+    let extra = rerolls.join("\n\n");
+    match &mut wake {
+        Some(message) => {
+            if !message.text.is_empty() {
+                message.text.push_str("\n\n");
+            }
+            message.text.push_str(&extra);
+        }
+        None => wake = Some(Message::user(extra)),
+    }
+    wake
 }
 
 fn format_user(u: &crate::tg::TgUser) -> String {
@@ -992,6 +1051,51 @@ mod tests {
         assert!(!is_model_command(&event_with_text("/modelx low")));
         assert!(!is_model_command(&event_with_text("story text /model")));
         assert!(!is_model_command(&event_with_text("/ping")));
+    }
+
+    #[test]
+    fn reroll_command_parsing() {
+        assert_eq!(
+            parse_reroll_command("/reroll too edgy").as_deref(),
+            Some(
+                "Reroll: User has indicated an issue with your last role-playing message: too edgy. \
+                 Rewrite the message using edit tool. Do not leave any excuses or mentions of \
+                 problematic content, just apply the fix"
+            )
+        );
+        assert_eq!(
+            parse_reroll_command("/reroll@rp_bot  wrong character  ").as_deref(),
+            Some(
+                "Reroll: User has indicated an issue with your last role-playing message: wrong \
+                 character. Rewrite the message using edit tool. Do not leave any excuses or \
+                 mentions of problematic content, just apply the fix"
+            )
+        );
+        assert_eq!(
+            parse_reroll_command("/reroll").as_deref(),
+            Some(
+                "Reroll: User has indicated an issue with your last role-playing message. Rewrite \
+                 the message using edit tool. Do not leave any excuses or mentions of problematic \
+                 content, just apply the fix"
+            )
+        );
+        assert_eq!(parse_reroll_command("/rerollx hi"), None);
+        assert_eq!(parse_reroll_command("text /reroll"), None);
+        assert_eq!(parse_reroll_command("/model glm-5.3"), None);
+    }
+
+    #[test]
+    fn reroll_becomes_the_user_wake() {
+        let channels = channels();
+        let event = event_with_text("/reroll fix canon");
+        let prompt = reroll_prompt(&event).unwrap();
+        let (text, images) = format_events(&[], Some(Duration::from_secs(1)), &channels);
+        assert!(text.is_none() && images.is_empty());
+        let wake = attach_rerolls(None, vec![prompt.clone()]).unwrap();
+        assert_eq!(wake.role, crate::session::Role::User);
+        assert_eq!(wake.text, prompt);
+        let wake = attach_rerolls(Some(Message::user("events")), vec![prompt.clone()]).unwrap();
+        assert_eq!(wake.text, format!("events\n\n{prompt}"));
     }
 
     #[test]

@@ -63,6 +63,9 @@ pub struct TelegramCfg {
     pub allowed_users: Vec<AllowedUser>,
     #[serde(default)]
     pub subscribed_topics: Vec<TopicCfg>,
+    /// Whole groups (chat ids): every topic in them wakes the agent.
+    #[serde(default, alias = "subscribed_chats")]
+    pub subscribed_groups: Vec<i64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -115,6 +118,13 @@ pub struct AgentCfg {
     pub idle_wake_secs: u64,
     #[serde(default = "default_true")]
     pub heartbeat: bool,
+    /// Notify the model on every service start (due/active timers summary).
+    #[serde(
+        default = "default_true",
+        alias = "startup_notification",
+        alias = "restart_notification"
+    )]
+    pub notify_on_restart: bool,
 }
 
 impl Config {
@@ -169,6 +179,25 @@ fn secret_from_credential(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_and_restart_notice_parse() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [telegram]
+            subscribed_groups = [-100123]
+            [llm]
+            [agent]
+            notify_on_restart = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.telegram.subscribed_groups, vec![-100123]);
+        assert!(!cfg.agent.notify_on_restart);
+        let defaults: Config = toml::from_str("[telegram]\n[llm]\n[agent]\n").unwrap();
+        assert!(defaults.telegram.subscribed_groups.is_empty());
+        assert!(defaults.agent.notify_on_restart);
+    }
 
     #[test]
     fn credential_file_is_trimmed_and_overridable() {

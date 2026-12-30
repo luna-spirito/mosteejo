@@ -209,8 +209,24 @@ pub enum Verdict {
 pub struct WatchList {
     pub allowed_users: Vec<i64>,
     pub subscribed_topics: Vec<(i64, i64)>,
+    /// Chat ids whose every topic (and the chat-level channel) wakes.
+    pub subscribed_groups: Vec<i64>,
     pub bot_id: i64,
     pub bot_username: String,
+}
+
+impl WatchList {
+    fn subscribed_topic(&self, chat_id: i64, thread_id: Option<i64>) -> bool {
+        self.subscribed_groups.contains(&chat_id)
+            || self
+                .subscribed_topics
+                .contains(&(chat_id, thread_id.unwrap_or(0)))
+    }
+
+    fn subscribed_chat(&self, chat_id: i64) -> bool {
+        self.subscribed_groups.contains(&chat_id)
+            || self.subscribed_topics.iter().any(|(c, _)| *c == chat_id)
+    }
 }
 
 pub fn classify(update: &Update, watch: &WatchList) -> Verdict {
@@ -228,11 +244,7 @@ pub fn classify(update: &Update, watch: &WatchList) -> Verdict {
     if from.is_bot || !watch.allowed_users.contains(&from.id) {
         return Verdict::Drop;
     }
-    if msg.chat.kind == "private"
-        || watch
-            .subscribed_topics
-            .contains(&(msg.chat.id, msg.message_thread_id.unwrap_or(0)))
-    {
+    if msg.chat.kind == "private" || watch.subscribed_topic(msg.chat.id, msg.message_thread_id) {
         return Verdict::Wake;
     }
     let text = msg.text.as_deref().unwrap_or_default();
@@ -261,12 +273,7 @@ fn classify_reaction(reaction: &MessageReaction, watch: &WatchList) -> Verdict {
     if !allowed {
         return Verdict::Drop;
     }
-    if reaction.chat.kind == "private"
-        || watch
-            .subscribed_topics
-            .iter()
-            .any(|(c, _)| *c == reaction.chat.id)
-    {
+    if reaction.chat.kind == "private" || watch.subscribed_chat(reaction.chat.id) {
         return Verdict::Wake;
     }
     Verdict::Queue
@@ -754,6 +761,7 @@ mod tests {
         WatchList {
             allowed_users: vec![1],
             subscribed_topics: vec![(-100, 42)],
+            subscribed_groups: vec![],
             bot_id: 7,
             bot_username: "rp_bot".into(),
         }
@@ -826,6 +834,27 @@ mod tests {
             forum_topic_edited: None,
         }));
         assert_eq!(classify(&reply, &w), Verdict::Wake);
+    }
+
+    #[test]
+    fn subscribed_groups_wake_every_topic() {
+        let mut w = watch();
+        w.subscribed_groups = vec![-555];
+        for thread in [None, Some(1), Some(13), Some(99)] {
+            assert_eq!(
+                classify(&update(Some(1), "supergroup", -555, thread, "hi"), &w),
+                Verdict::Wake
+            );
+        }
+        assert_eq!(
+            classify(&reaction(Some(1), "supergroup", -555), &w),
+            Verdict::Wake
+        );
+        // Other groups still queue.
+        assert_eq!(
+            classify(&update(Some(1), "supergroup", -100, Some(9), "idle"), &w),
+            Verdict::Queue
+        );
     }
 
     #[test]

@@ -25,6 +25,9 @@ thread_id = 42
 chat_id = -1001234567890
 thread_id = 7
 
+# Whole groups to watch: every topic (including future ones) wakes the bot.
+# subscribed_groups = [-1009876543210]
+
 [llm]
 # api_key = "..."
 base_url = "https://api.z.ai/api/paas/v4"
@@ -63,6 +66,9 @@ state_dir = "state"
 idle_wake_secs = 600
 # Send a heartbeat prompt even when nothing happened during the tick.
 heartbeat = true
+# Send the timers session-start notification and run a turn on every restart.
+# Set false on machines that restart often; overdue timers still fire.
+notify_on_restart = true
 
 # Filesystem encryption is configured by the NixOS module
 # (`agent.encryptedStorage`), not in rp.toml. Old `rps1:` session records are
