@@ -85,6 +85,10 @@ pub struct TgMessage {
     #[serde(default)]
     pub document: Option<TgDocument>,
     #[serde(default)]
+    pub voice: Option<TgVoice>,
+    #[serde(default)]
+    pub audio: Option<TgAudio>,
+    #[serde(default)]
     pub reply_to_message: Option<Box<TgMessage>>,
     /// Topic title, learned passively: the creation service message itself,
     /// a rename, or (attached to every non-reply message of a topic) the
@@ -192,6 +196,20 @@ pub struct TgDocument {
     pub file_id: String,
     #[serde(default)]
     pub file_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgVoice {
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgAudio {
+    pub file_id: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
 }
 
 /// Outcome of the ingress filter.
@@ -279,11 +297,26 @@ fn classify_reaction(reaction: &MessageReaction, watch: &WatchList) -> Verdict {
     Verdict::Queue
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    File,
+}
+
 /// A downloaded attachment referenced by the formatted wake message.
 #[derive(Debug)]
 pub struct Attachment {
     pub path: PathBuf,
-    pub is_image: bool,
+    pub kind: AttachmentKind,
+    /// Automatic transcription for audio attachments: success text or error.
+    pub transcript: Option<Result<String, String>>,
+}
+
+impl Attachment {
+    pub fn is_audio(&self) -> bool {
+        self.kind == AttachmentKind::Audio
+    }
 }
 
 /// One filtered update prepared for the agent: either a (possibly edited)
@@ -469,8 +502,8 @@ impl Telegram {
         Ok(bytes.to_vec())
     }
 
-    /// Download photo/document attachments into `downloads_dir`; text-only
-    /// messages produce no attachments.
+    /// Download photo/document/voice/audio attachments into `downloads_dir`;
+    /// text-only messages produce no attachments.
     pub async fn fetch_attachments(
         &self,
         msg: &TgMessage,
@@ -478,13 +511,33 @@ impl Telegram {
     ) -> Result<Vec<Attachment>> {
         let mut out = Vec::new();
         std::fs::create_dir_all(downloads_dir)?;
+        let mut push = |path: PathBuf, kind: AttachmentKind| {
+            out.push(Attachment {
+                path,
+                kind,
+                transcript: None,
+            });
+        };
         if let Some(photo) = msg.photo.last() {
             let path = downloads_dir.join(format!("photo_{}.jpg", msg.message_id));
             std::fs::write(&path, self.download(&photo.file_id).await?)?;
-            out.push(Attachment {
-                path,
-                is_image: true,
-            });
+            push(path, AttachmentKind::Image);
+        }
+        if let Some(voice) = &msg.voice {
+            // Telegram voice notes are always Ogg/Opus.
+            let path = downloads_dir.join(format!("voice_{}.ogg", msg.message_id));
+            std::fs::write(&path, self.download(&voice.file_id).await?)?;
+            push(path, AttachmentKind::Audio);
+        }
+        if let Some(audio) = &msg.audio {
+            let name = audio
+                .file_name
+                .as_deref()
+                .map(|n| n.rsplit('/').next().unwrap_or(n).to_string())
+                .unwrap_or_else(|| format!("audio_{}", msg.message_id));
+            let path = downloads_dir.join(format!("{}_{}", msg.message_id, name));
+            std::fs::write(&path, self.download(&audio.file_id).await?)?;
+            push(path, AttachmentKind::Audio);
         }
         if let Some(doc) = &msg.document {
             let name = doc
@@ -494,10 +547,12 @@ impl Telegram {
                 .unwrap_or_else(|| format!("file_{}", msg.message_id));
             let path = downloads_dir.join(format!("{}_{}", msg.message_id, name));
             std::fs::write(&path, self.download(&doc.file_id).await?)?;
-            out.push(Attachment {
-                path,
-                is_image: false,
-            });
+            let kind = if is_audio_file(&name, doc.mime_type.as_deref()) {
+                AttachmentKind::Audio
+            } else {
+                AttachmentKind::File
+            };
+            push(path, kind);
         }
         Ok(out)
     }
@@ -508,6 +563,18 @@ impl Telegram {
             base64::engine::general_purpose::STANDARD.encode(bytes)
         )
     }
+}
+
+/// Whether a downloaded document looks like decodable audio (voice notes are
+/// handled separately via `TgMessage::voice`).
+fn is_audio_file(name: &str, mime: Option<&str>) -> bool {
+    if mime.is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/")) {
+        return true;
+    }
+    matches!(
+        name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "ogg" | "oga" | "opus" | "mp3" | "wav" | "flac" | "m4a" | "aac" | "aiff" | "aif" | "amr"
+    )
 }
 
 /// Render model-authored Markdown into the HTML dialect Telegram accepts
@@ -715,6 +782,8 @@ mod tests {
                 caption: None,
                 photo: vec![],
                 document: None,
+                voice: None,
+                audio: None,
                 reply_to_message: None,
                 forum_topic_created: None,
                 forum_topic_edited: None,
@@ -829,6 +898,8 @@ mod tests {
             caption: None,
             photo: vec![],
             document: None,
+            voice: None,
+            audio: None,
             reply_to_message: None,
             forum_topic_created: None,
             forum_topic_edited: None,

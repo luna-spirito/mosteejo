@@ -107,7 +107,19 @@ impl Channels {
     /// Record a passing message: register the channel, learn its topic
     /// title, append the log line. Edits are new lines, not replacements —
     /// the log is append-only history.
+    #[cfg(test)]
     pub fn observe_message(&mut self, msg: &TgMessage, edited: bool) {
+        self.observe_message_with(msg, edited, None);
+    }
+
+    /// Like `observe_message`, but includes the automatic audio transcript in
+    /// the chat log when the message has no text/caption of its own.
+    pub fn observe_message_with(
+        &mut self,
+        msg: &TgMessage,
+        edited: bool,
+        audio_transcript: Option<&str>,
+    ) {
         let key = (msg.chat.id, msg.message_thread_id);
         let mut changed = match self.channels.contains_key(&key) {
             true => false,
@@ -116,7 +128,18 @@ impl Channels {
         if let Some(title) = msg.topic_title() {
             changed |= self.learn_topic(key, title);
         }
-        if let Some(text) = msg.text.as_ref().or(msg.caption.as_ref()) {
+        let body = msg
+            .text
+            .as_deref()
+            .or(msg.caption.as_deref())
+            .map(str::to_string)
+            .or_else(|| {
+                audio_transcript
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!("[voice transcript] {t}"))
+            });
+        if let Some(text) = body {
             let author = match &msg.from {
                 Some(u) => u.display_name(),
                 // Channel posts are authored by the channel itself.
@@ -463,6 +486,8 @@ mod tests {
             caption: None,
             photo: vec![],
             document: None,
+            voice: None,
+            audio: None,
             reply_to_message: None,
             forum_topic_created: None,
             forum_topic_edited: None,

@@ -3,6 +3,7 @@
 //! the agent.
 
 mod agent;
+mod asr;
 mod channels;
 mod config;
 mod llm;
@@ -12,6 +13,7 @@ mod timers;
 mod tools;
 
 use crate::agent::{Agent, Inbox};
+use crate::asr::AsrClient;
 use crate::channels::Channels;
 use crate::config::Config;
 use crate::llm::Llm;
@@ -94,9 +96,19 @@ async fn run(cfg: Config) -> Result<()> {
     ));
 
     let llm = Llm::new(&cfg.llm.base_url, cfg.llm.api_key.clone().expect("resolved by config"))?;
+    let asr = cfg
+        .transcribe
+        .url
+        .as_deref()
+        .map(AsrClient::new)
+        .transpose()
+        .context("init transcription client")?;
+    if asr.is_some() {
+        tracing::info!(url = ?cfg.transcribe.url, "automatic transcription enabled");
+    }
     let channels = Channels::load(&cfg.agent.state_dir, &cfg.agent.workspace_dir);
     let timers = Timers::load(&cfg.agent.state_dir);
-    Agent::new(cfg, llm, tg, session, Inbox { rx, notify }, watch, channels, timers)
+    Agent::new(cfg, llm, tg, session, Inbox { rx, notify }, watch, channels, timers, asr)
         .run()
         .await
 }

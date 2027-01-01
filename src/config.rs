@@ -50,6 +50,15 @@ pub struct Config {
     pub telegram: TelegramCfg,
     pub llm: LlmCfg,
     pub agent: AgentCfg,
+    #[serde(default)]
+    pub transcribe: TranscribeCfg,
+}
+
+#[derive(Deserialize, Clone, Default)]
+pub struct TranscribeCfg {
+    /// Base URL of the local rp-asr HTTP transcription service; null disables
+    /// automatic voice transcription (and the transcribe tool).
+    pub url: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]

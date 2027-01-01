@@ -2,6 +2,7 @@
 //! scheduling. Handlers never fail — every outcome becomes model-readable
 //! text, so a tool error can never take down the turn.
 
+use crate::asr::AsrClient;
 use crate::channels::{Channels, Key};
 use crate::timers::{self, Timers, MAX_SECS};
 use crate::tg::Telegram;
@@ -25,6 +26,7 @@ pub struct Tools<'a> {
     pub channels: &'a Channels,
     pub timers: &'a mut Timers,
     pub workspace: &'a Path,
+    pub asr: Option<&'a AsrClient>,
 }
 
 pub fn schemas() -> Value {
@@ -35,6 +37,7 @@ pub fn schemas() -> Value {
         edit_schema(),
         send_message_schema(),
         edit_message_schema(),
+        transcribe_schema(),
         set_timer_schema(),
         cancel_timer_schema(),
         // send_typing_schema(),
@@ -124,6 +127,20 @@ fn edit_message_schema() -> Value {
     )
 }
 
+fn transcribe_schema() -> Value {
+    schema(
+        "transcribe",
+        "Transcribe an audio file (ogg/opus, mp3, wav, flac) to text using the local \
+         speech-to-text service (Russian/English, CPU). Incoming voice messages are \
+         transcribed automatically; use this for other audio files or to retry a failed \
+         transcription.",
+        json!({
+            "path": { "type": "string", "description": "Audio file path, relative to the workspace directory unless absolute." }
+        }),
+        &["path"],
+    )
+}
+
 #[allow(dead_code)] // disabled in schemas() for now, kept for easy re-enable
 fn send_typing_schema() -> Value {
     schema(
@@ -193,6 +210,7 @@ impl<'a> Tools<'a> {
             "edit_file" => self.edit_file(&args),
             "send_message" => self.send_message(&args).await,
             "edit_message" => self.edit_message(&args).await,
+            "transcribe" => self.transcribe(&args).await,
             "set_timer" => self.set_timer(&args),
             "cancel_timer" => self.cancel_timer(&args),
             "send_typing" => self.send_typing(&args).await,
@@ -405,6 +423,24 @@ impl<'a> Tools<'a> {
         }
     }
 
+    async fn transcribe(&self, args: &Value) -> String {
+        let Some(path) = str_arg(args, "path") else {
+            return err_arg("path");
+        };
+        let Some(asr) = self.asr else {
+            return "Error: transcription service is not configured.".into();
+        };
+        let path = self.resolve(path);
+        if !path.is_file() {
+            return format!("Error: audio file not found: {}", path.display());
+        }
+        match asr.transcribe_file(&path).await {
+            Ok(text) if !text.trim().is_empty() => text,
+            Ok(_) => "(no speech recognized)".into(),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
     fn set_timer(&mut self, args: &Value) -> String {
         let (Some(name), Some(delay)) =
             (str_arg(args, "name"), args.get("delay_secs").and_then(Value::as_u64))
@@ -593,6 +629,7 @@ mod tests {
             channels,
             timers,
             workspace: dir,
+            asr: None,
         }
     }
 

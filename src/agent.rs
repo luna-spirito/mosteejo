@@ -7,14 +7,15 @@
 //! the conversation as one user message, then a normal turn runs
 //! (LLM <-> tools) until the model stops calling tools.
 
+use crate::asr::AsrClient;
 use crate::channels::Channels;
 use crate::config::Config;
 use crate::llm::{ChatError, ChatOptions, Llm, Reply};
 use crate::session::{Message, Session, ToolCall, message_tokens, shadow_count};
 use crate::timers::{self, Timers};
 use crate::tg::{
-    Attachment, Event, EventKind, MessageReaction, Telegram, Verdict, WatchList, render_reactions,
-    timestamp,
+    Attachment, AttachmentKind, Event, EventKind, MessageReaction, Telegram, Verdict, WatchList,
+    render_reactions, timestamp,
 };
 use crate::tools::Tools;
 use anyhow::{Result, anyhow};
@@ -214,6 +215,7 @@ pub struct Agent {
     watch: WatchList,
     channels: Channels,
     timers: Timers,
+    asr: Option<AsrClient>,
     schemas: Value,
     choice: ModelChoice,
     last_wake: Instant,
@@ -237,6 +239,7 @@ impl Agent {
         watch: WatchList,
         channels: Channels,
         timers: Timers,
+        asr: Option<AsrClient>,
     ) -> Self {
         let schemas = crate::tools::schemas();
         let choice = ModelChoice::load(
@@ -254,6 +257,7 @@ impl Agent {
             watch,
             channels,
             timers,
+            asr,
             schemas,
             choice,
             last_wake: Instant::now(),
@@ -432,14 +436,41 @@ impl Agent {
                 tracing::debug!(user = ?msg.from.as_ref().map(|u| u.id), "dropped disallowed update");
                 continue;
             }
-            let attachments = match self.tg.fetch_attachments(msg, &downloads).await {
+            let mut attachments = match self.tg.fetch_attachments(msg, &downloads).await {
                 Ok(a) => a,
                 Err(e) => {
                     tracing::warn!(error = %e, "attachment download failed");
                     vec![]
                 }
             };
-            self.channels.observe_message(msg, update.edited());
+            // Automatic voice/audio transcription: the transcript is embedded
+            // in the event text, and the audio file stays available on disk.
+            if let Some(asr) = &self.asr {
+                for attachment in attachments.iter_mut().filter(|a| a.is_audio()) {
+                    let started = Instant::now();
+                    let result = asr.transcribe_file(&attachment.path).await;
+                    match &result {
+                        Ok(text) => tracing::info!(
+                            path = %attachment.path.display(),
+                            ms = started.elapsed().as_millis() as u64,
+                            chars = text.len(),
+                            "audio transcribed"
+                        ),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            path = %attachment.path.display(),
+                            "audio transcription failed"
+                        ),
+                    }
+                    attachment.transcript = Some(result.map_err(|e| e.to_string()));
+                }
+            }
+            let transcript = attachments.iter().find_map(|a| match &a.transcript {
+                Some(Ok(text)) if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            });
+            self.channels
+                .observe_message_with(msg, update.edited(), transcript);
             events.push(Event {
                 kind: EventKind::Message {
                     msg: msg.clone(),
@@ -468,6 +499,7 @@ impl Agent {
             channels: &self.channels,
             timers: &mut self.timers,
             workspace: &self.cfg.agent.workspace_dir,
+            asr: self.asr.as_ref(),
         }
     }
 
@@ -766,20 +798,36 @@ fn describe_message(
         "--- [{time}] {author} in {channel}, message #{}{edited_note}{reply_note}\n",
         m.message_id
     );
-    let body = m
-        .text
-        .clone()
-        .or_else(|| m.caption.clone())
-        .unwrap_or_else(|| "(no text)".into());
+    let body = match m.text.clone().or_else(|| m.caption.clone()) {
+        Some(body) => body,
+        None if attachments.iter().any(|a| a.is_audio()) => "(voice/audio message)".into(),
+        None => "(no text)".into(),
+    };
     out.push_str(&body);
     out.push('\n');
     for a in attachments {
-        let kind = if a.is_image { "image" } else { "file" };
+        let kind = match a.kind {
+            AttachmentKind::Image => "image",
+            AttachmentKind::Audio => "audio",
+            AttachmentKind::File => "file",
+        };
         let size = std::fs::metadata(&a.path).map(|md| md.len()).unwrap_or(0);
         out.push_str(&format!(
             "[attachment: {kind} saved to {} ({size} bytes)]\n",
             a.path.display()
         ));
+        if let Some(result) = &a.transcript {
+            match result {
+                Ok(text) if !text.trim().is_empty() => {
+                    out.push_str(&format!("[transcription: {}]\n", text.trim()));
+                }
+                Ok(_) => out.push_str("[transcription: (empty)]\n"),
+                Err(e) => out.push_str(&format!(
+                    "[transcription failed: {e}] (the audio file is saved above; \
+                     you can retry with the transcribe tool)\n"
+                )),
+            }
+        }
     }
     out
 }
@@ -958,6 +1006,8 @@ mod tests {
                     caption: None,
                     photo: vec![],
                     document: None,
+                    voice: None,
+                    audio: None,
                     reply_to_message: None,
                     forum_topic_created: None,
                     forum_topic_edited: None,
@@ -1109,7 +1159,8 @@ mod tests {
 
         let att = |p: &std::path::Path| Attachment {
             path: p.to_path_buf(),
-            is_image: false,
+            kind: AttachmentKind::File,
+            transcript: None,
         };
         assert!(
             image_data_url(&att(&png))

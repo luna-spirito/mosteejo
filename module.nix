@@ -210,6 +210,15 @@ let
           };
         };
       };
+
+      transcribe = {
+        url = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "http://10.200.0.1:8129";
+          description = "Base URL of the rp-asr HTTP transcription service. When set, voice/audio attachments are transcribed automatically (the audio file is still saved) and a transcribe tool is exposed. Null disables transcription.";
+        };
+      };
     };
 
     config =
@@ -250,6 +259,9 @@ let
             idle_wake_secs = config.agent.idleWakeSecs;
             heartbeat = config.agent.heartbeat;
             notify_on_restart = config.agent.notifyOnRestart;
+          };
+          transcribe = dropNull {
+            url = config.transcribe.url;
           };
         };
       };

@@ -70,6 +70,12 @@ heartbeat = true
 # Set false on machines that restart often; overdue timers still fire.
 notify_on_restart = true
 
+[transcribe]
+# Local speech-to-text service (host-side rp-asr). When set, voice/audio
+# attachments are transcribed automatically and the transcript is shown to
+# the model next to the saved audio file; a `transcribe` tool is also exposed.
+# url = "http://10.200.0.1:8129"
+
 # Filesystem encryption is configured by the NixOS module
 # (`agent.encryptedStorage`), not in rp.toml. Old `rps1:` session records are
 # still read automatically; new records are plain JSONL inside the mount.
